@@ -557,3 +557,26 @@ def test_prompt_forbids_kb_and_tasks_for_none():
     with open(os.path.join(ROOT, "config", "calls_prompt.md"), encoding="utf-8") as f:
         text = f.read()
     assert "при уверенном `track: none`" in text and "откатываются" in text
+
+
+def test_complete_cloud_transcript_with_fewer_long_turns():
+    speech = ("обсудили правки к ролику и следующий шаг " * 18).strip()
+    meta = "---\ntranscript_source: krisp-mcp\nkrisp_mcp_id: m\n---\n**Длительность:** 9мин\n"
+    body = "## Транскрипт\n**Антон | 00:01**\n%s\n**Саша | 09:00**\nДа." % speech
+    assert cr.transcript_ready(meta + body)[0]
+    assert not cr.transcript_ready(meta + body.replace("09:00", "01:00"))[0]
+    assert not cr.transcript_ready(meta + speech + "\n" + body.replace(speech, "Привет"))[0]
+
+
+def test_simultaneous_local_and_cloud_produce_one_report(env):
+    first = "{meeting} 01 03 PM - local – 2026-10-23.md"
+    second = "{meeting} without time – 2026-10-23.md"
+    for name, title, source in [(first, "01:03 PM - local", "local-whisper-tiny"),
+                                (second, "Cloud", "krisp-mcp")]:
+        body = _rec(title, "2026-10-23 13:23", ["19:41"])
+        body = body.replace("date: ", "krisp_call_id: shared\ntranscript_source: " + source + "\ndate: ")
+        add_transcript(env, name, body)
+    fake = Fake()
+    tick(env, fake, max_calls=2)
+    assert len(fake.sent) == len(fake.prompts) == 1
+    assert cr.load_state(env)["calls"][first]["duplicate_of"] == second

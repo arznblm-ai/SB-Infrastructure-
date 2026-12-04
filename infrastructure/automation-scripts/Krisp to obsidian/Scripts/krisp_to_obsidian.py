@@ -7,6 +7,8 @@ Krisp → Obsidian
 """
 
 import base64
+import fcntl
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -404,6 +406,16 @@ def build_note_index(notes_dir: Path) -> dict[str, dict[str, list[Path]]]:
         if mcp_id:
             index["mcp_ids"].setdefault(mcp_id, []).append(filepath)
     return index
+
+
+@contextmanager
+def note_write_lock():
+    """Both local importers must select and update the same note under one lock."""
+    directory = Path.home() / ".krisp-obsidian"
+    directory.mkdir(exist_ok=True)
+    with (directory / "notes.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def find_existing_note_path(
@@ -953,59 +965,61 @@ def fetch_and_inject_transcript(call: dict, filepath: Path) -> tuple[bool, Path]
         # Используем локально очищенное MCP-название без внешних LLM/API.
         key_points = extract_key_points(doc_text)
         ai_title = generate_meeting_title(match["name"], key_points)
-        source_filepath = filepath
-        filepath_message = ""
-        if ai_title:
-            new_filepath = pick_ai_title_filepath(filepath, ai_title, call["date_str"])
-            old_filepath = filepath
-            filepath = move_note_if_needed(filepath, new_filepath)
-            if filepath != old_filepath:
-                if filepath.exists() and filepath == new_filepath and old_filepath.exists():
-                    filepath_message = (
-                        f"  [MCP] использую существующую заметку → «{ai_title}»"
-                    )
-                else:
-                    filepath_message = f"  [MCP] переименовано → «{ai_title}»"
+        with note_write_lock():
+            source_filepath = filepath
+            filepath_message = ""
+            if ai_title:
+                new_filepath = pick_ai_title_filepath(filepath, ai_title, call["date_str"])
+                old_filepath = filepath
+                filepath = move_note_if_needed(filepath, new_filepath)
+                if filepath != old_filepath:
+                    if filepath.exists() and filepath == new_filepath and old_filepath.exists():
+                        filepath_message = (
+                            f"  [MCP] использую существующую заметку → «{ai_title}»"
+                        )
+                    else:
+                        filepath_message = f"  [MCP] переименовано → «{ai_title}»"
 
+            if not ensure_note_metadata(
+                filepath,
+                call.get("call_id", ""),
+                match["id"],
+            ):
+                if source_filepath.exists():
+                    filepath = source_filepath
+                if call.get("_mcp_id") == match["id"]:
+                    call.pop("_mcp_id", None)
+                print(
+                    f"  ⚠ WARN: MCP-матч «{match['name']}» отклонён как чужая "
+                    f"заметка, жду {MCP_RETRY_INTERVAL}с..."
+                )
+            else:
+                if filepath_message:
+                    print(filepath_message)
+                inject_mcp_content(filepath, mcp_section)
+                set_transcript_source(filepath, "krisp-mcp")
+                print(f"  [MCP] транскрипт вставлен из «{match['name']}»")
+                return True, filepath
+
+        time.sleep(MCP_RETRY_INTERVAL)
+
+    # Все попытки исчерпаны
+    with note_write_lock():
+        if filepath.exists() and has_real_transcript(filepath.read_text(encoding="utf-8")):
+            # Локальный (parakeet/whisper) транскрипт уже на месте — заглушкой не затирать.
+            print(f"  [MCP] пропускаю: заметка уже содержит транскрипт — {filepath.name}")
+            return False, filepath
         if not ensure_note_metadata(
             filepath,
             call.get("call_id", ""),
-            match["id"],
+            call.get("_mcp_id", ""),
         ):
-            if source_filepath.exists():
-                filepath = source_filepath
-            if call.get("_mcp_id") == match["id"]:
-                call.pop("_mcp_id", None)
-            print(
-                f"  ⚠ WARN: MCP-матч «{match['name']}» отклонён как чужая "
-                f"заметка, жду {MCP_RETRY_INTERVAL}с..."
-            )
-            time.sleep(MCP_RETRY_INTERVAL)
-            continue
-
-        if filepath_message:
-            print(filepath_message)
-        inject_mcp_content(filepath, mcp_section)
-        set_transcript_source(filepath, "krisp-mcp")
-        print(f"  [MCP] транскрипт вставлен из «{match['name']}»")
-        return True, filepath
-
-    # Все попытки исчерпаны
-    if filepath.exists() and has_real_transcript(filepath.read_text(encoding="utf-8")):
-        # Локальный (parakeet/whisper) транскрипт уже на месте — заглушкой не затирать.
-        print(f"  [MCP] пропускаю: заметка уже содержит транскрипт — {filepath.name}")
+            return False, filepath
+        inject_mcp_content(
+            filepath,
+            f"## Транскрипт\n\n{TRANSCRIPT_MISSING_PLACEHOLDER}"
+        )
         return False, filepath
-    if not ensure_note_metadata(
-        filepath,
-        call.get("call_id", ""),
-        call.get("_mcp_id", ""),
-    ):
-        return False, filepath
-    inject_mcp_content(
-        filepath,
-        f"## Транскрипт\n\n{TRANSCRIPT_MISSING_PLACEHOLDER}"
-    )
-    return False, filepath
 
 
 def main():
@@ -1020,7 +1034,6 @@ def main():
     # Кэш MCP-встреч по дате и уже обработанные MCP ID (против дублей)
     mcp_cache: dict = {}
     processed_mcp_ids: set = set()
-    note_index = build_note_index(VAULT_MEETINGS)
 
     for call in calls:
         generic_fallback = False
@@ -1069,45 +1082,46 @@ def main():
 
         clean    = clean_name_for_filename(call["call_name"])
         filename = f"{{meeting}} {clean} – {call['date_str']}.md"
-        filepath = find_existing_note_path(call, VAULT_MEETINGS / filename, note_index)
-
-        # Если файл существует и транскрипт уже получен — пропускаем
-        if filepath.exists():
-            content = filepath.read_text(encoding="utf-8")
-            if not note_is_pending(content):
-                if generic_fallback:
-                    print(
-                        f"ℹ «{call['call_name']}»: fallback-заметка не создана — "
-                        f"найдена уже завершённая заметка {filepath.name}"
-                    )
-                skipped += 1
-                continue
-            if not should_retry_pending_note(filepath, content):
-                if generic_fallback:
-                    print(
-                        f"ℹ «{call['call_name']}»: fallback-заметка не создана — "
-                        f"найдена pending-заметка старше {STALE_PENDING_RETRY_DAYS} дней: {filepath.name}"
-                    )
-                skipped += 1
-                continue
-            # Транскрипт ещё не получен — пробуем снова
-            if generic_fallback:
-                print(
-                    f"ℹ «{call['call_name']}»: fallback-заметка уже существует — "
-                    f"повтор MCP для {filepath.name}"
-                )
-            else:
-                print(f"↻ повтор MCP для: {filepath.name}")
-        else:
-            # 1. Создаём заметку сразу (с плейсхолдером транскрипта)
-            filepath.write_text(build_note_text(call), encoding="utf-8")
-            sync_note_timestamp(filepath, call["date_str"])
-            if generic_fallback:
-                print(f"✓ fallback-заметка с generic-именем создана: {filepath.name}")
-            else:
-                print(f"✓ создано: {filepath.name}")
-            created += 1
+        with note_write_lock():
             note_index = build_note_index(VAULT_MEETINGS)
+            filepath = find_existing_note_path(call, VAULT_MEETINGS / filename, note_index)
+
+            # Если файл существует и транскрипт уже получен — пропускаем
+            if filepath.exists():
+                content = filepath.read_text(encoding="utf-8")
+                if not note_is_pending(content):
+                    if generic_fallback:
+                        print(
+                            f"ℹ «{call['call_name']}»: fallback-заметка не создана — "
+                            f"найдена уже завершённая заметка {filepath.name}"
+                        )
+                    skipped += 1
+                    continue
+                if not should_retry_pending_note(filepath, content):
+                    if generic_fallback:
+                        print(
+                            f"ℹ «{call['call_name']}»: fallback-заметка не создана — "
+                            f"найдена pending-заметка старше {STALE_PENDING_RETRY_DAYS} дней: {filepath.name}"
+                        )
+                    skipped += 1
+                    continue
+                # Транскрипт ещё не получен — пробуем снова
+                if generic_fallback:
+                    print(
+                        f"ℹ «{call['call_name']}»: fallback-заметка уже существует — "
+                        f"повтор MCP для {filepath.name}"
+                    )
+                else:
+                    print(f"↻ повтор MCP для: {filepath.name}")
+            else:
+                # 1. Создаём заметку сразу (с плейсхолдером транскрипта)
+                filepath.write_text(build_note_text(call), encoding="utf-8")
+                sync_note_timestamp(filepath, call["date_str"])
+                if generic_fallback:
+                    print(f"✓ fallback-заметка с generic-именем создана: {filepath.name}")
+                else:
+                    print(f"✓ создано: {filepath.name}")
+                created += 1
 
         # Отмечаем MCP ID как обработанный (защита от дублей)
         if call.get("_mcp_id"):
@@ -1115,7 +1129,6 @@ def main():
 
         # 2. Тянем транскрипт из MCP
         success, filepath = fetch_and_inject_transcript(call, filepath)
-        note_index = build_note_index(VAULT_MEETINGS)
         if not success:
             print(f"  ⚠ транскрипт не получен за отведённое время")
 

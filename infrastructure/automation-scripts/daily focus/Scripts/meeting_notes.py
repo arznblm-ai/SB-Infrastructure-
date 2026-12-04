@@ -24,6 +24,7 @@ VPS, где их читает TG-бот (см. sync_state_to_vps; на само�
 
 import argparse
 import datetime as dt
+from collections import Counter
 import json
 import os
 import re
@@ -405,6 +406,45 @@ def is_ready(content: str) -> bool:
     if TRANSCRIPT_LOADING_PLACEHOLDER in content or TRANSCRIPT_MISSING_PLACEHOLDER in content:
         return False
     return len(extract_section(content, "Транскрипт")) >= TRANSCRIPT_MIN_CHARS
+
+
+def _meeting_minute_and_duration(content: str) -> tuple[Optional[str], Optional[str]]:
+    minute = re.search(r"(?m)^\*\*Дата:\*\*\s*(\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2})", content)
+    duration = re.search(r"(?m)^\*\*Длительность:\*\*\s*(\S+)", content)
+    return (minute.group(1) if minute else None, duration.group(1).lower() if duration else None)
+
+
+def is_local_cloud_duplicate(a: str, b: str) -> bool:
+    """True only for a matching local Whisper/Krisp pair of one cloud call."""
+    sources = {extract_frontmatter_value(a, "transcript_source"), extract_frontmatter_value(b, "transcript_source")}
+    if sources != {"local-whisper-tiny", "krisp-mcp"}:
+        return False
+    call_id = extract_frontmatter_value(a, "krisp_call_id")
+    if not call_id or call_id != extract_frontmatter_value(b, "krisp_call_id"):
+        return False
+    if _meeting_minute_and_duration(a) != _meeting_minute_and_duration(b):
+        return False
+    minute, duration = _meeting_minute_and_duration(a)
+    if not minute or not duration:
+        return False
+    words_a = Counter(re.findall(r"\w+", extract_section(a, "Транскрипт").lower()))
+    words_b = Counter(re.findall(r"\w+", extract_section(b, "Транскрипт").lower()))
+    n_a, n_b = sum(words_a.values()), sum(words_b.values())
+    if min(n_a, n_b) < 100:
+        return False
+    overlap = sum((words_a & words_b).values()) / min(n_a, n_b)
+    return overlap >= 0.70
+
+
+def benign_duplicate_keys(notes: list[tuple[Path, str, str, dt.date]]) -> set[str]:
+    """Identify keys represented by exactly one verified local/cloud duplicate pair."""
+    grouped: dict[str, list[tuple[Path, str, str, dt.date]]] = {}
+    for note in notes:
+        grouped.setdefault(note[2], []).append(note)
+    return {
+        key for key, pair in grouped.items()
+        if len(pair) == 2 and is_local_cloud_duplicate(pair[0][1], pair[1][1])
+    }
 
 
 def build_llm_body(content: str) -> str:
@@ -1400,8 +1440,15 @@ def main() -> int:
         paths_by_key: dict[str, list[Path]] = {}
         for path, _content, key, _date in notes:
             paths_by_key.setdefault(key, []).append(path)
+        benign_keys = benign_duplicate_keys(notes)
         for key, dup_paths in paths_by_key.items():
             if len(dup_paths) < 2:
+                continue
+            if key in benign_keys:
+                # The cloud transcription is canonical; local Whisper is retained as source evidence.
+                cloud = next(n for n in notes if n[2] == key and extract_frontmatter_value(n[1], "transcript_source") == "krisp-mcp")
+                notes = [n for n in notes if n[2] != key or n is cloud]
+                log(f"duplicate pair recognized as local/cloud copy; using cloud: {cloud[0].name}")
                 continue
             entry = meetings.setdefault(key, {})
             if entry.get("dup_warned"):

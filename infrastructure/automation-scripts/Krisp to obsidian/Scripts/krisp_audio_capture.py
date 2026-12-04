@@ -610,14 +610,15 @@ def process_staged_files(state: dict[str, dict[str, Any]], helper) -> None:
                 audio_meta,
                 use_stream_id=use_stream_id,
             )
-            result, filepath = write_local_note(
-                helper,
-                call,
-                entry.get("transcript", ""),
-                audio_meta["stream_id"],
-                use_stream_id,
-                archive_target,
-            )
+            with helper.note_write_lock():
+                result, filepath = write_local_note(
+                    helper,
+                    call,
+                    entry.get("transcript", ""),
+                    audio_meta["stream_id"],
+                    use_stream_id,
+                    archive_target,
+                )
             archived = archive_audio(staged, archive_target)
             entry.update(
                 {

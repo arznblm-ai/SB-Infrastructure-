@@ -295,13 +295,24 @@ def speaker_lines(text):
 
 
 def transcript_ready(text):
-    """(готов?, причина). Пустой Krisp или <30 реплик — ждём."""
+    """Готовность по числу реплик или по содержанию короткой облачной записи."""
     if EMPTY_MARKER in (text or ""):
         return False, "empty"
     n = speaker_lines(text)
-    if n < MIN_SPEAKER_LINES:
-        return False, "short:%d" % n
-    return True, "ok:%d" % n
+    if n >= MIN_SPEAKER_LINES:
+        return True, "ok:%d" % n
+    fm = frontmatter(text)
+    if fm.get("transcript_source") == "krisp-mcp" and fm.get("krisp_mcp_id"):
+        body = (text or "").partition("## Транскрипт\n")[2].split("\n## ", 1)[0]
+        stamps = [_clock_seconds(a) for a, _ in STAMP_RE.findall(body) if a]
+        speech = STAMP_RE.sub("", body)
+        duration = DURATION_LINE_RE.search(text)
+        if duration and len(stamps) >= 2:
+            minutes = int(duration[1] or 0) * 60 + int(duration[2] or 0)
+            if (minutes > 0 and stamps == sorted(stamps) and stamps[-1] > stamps[0]
+                    and stamps[-1] >= 0.8 * minutes * 60 and len(speech.split()) >= 100):
+                return True, "cloud:%d" % n
+    return False, "short:%d" % n
 
 
 def _clock_seconds(stamp):
@@ -364,7 +375,14 @@ def find_duplicate(cfg, state, cand):
         m = NAME_DATE_RE.search(name)
         if not m or m.group(1) != cand["date"].isoformat():
             continue
-        if same_call(sig, call_signature(read_text(path))):
+        other = read_text(path)
+        # A local placeholder can use the start time in the title, while the
+        # cloud title has no time. Both exports retain the same capture date line.
+        a, b = DATE_LINE_RE.search(cand["text"]), DATE_LINE_RE.search(other)
+        if (cand.get("krisp_call_id") and cand["krisp_call_id"] == entry.get("krisp_call_id")
+                and a and b and a[0] == b[0] and same_call((0, sig[1]), (0, call_signature(other)[1]))):
+            return name
+        if same_call(sig, call_signature(other)):
             return name
     return None
 
@@ -406,7 +424,7 @@ def scan_candidates(cfg, state, now, since=None):
     """Файлы на разбор (старые первыми): окно дат, mtime ≥20 мин, не финальные в state."""
     start = since or (now.astimezone(MSK).date() - timedelta(days=WINDOW_DAYS))
     calls = state.get("calls", {})
-    done_ids = {v.get("krisp_call_id") for v in calls.values() if v.get("status") in FINAL and v.get("krisp_call_id")}
+    done_ids = {v.get("krisp_call_id") for v in calls.values() if v.get("status") in HANDLED and v.get("krisp_call_id")}
     out = []
     prefix = TRANSCRIPT_GLOB.split("*", 1)[0]  # "{meeting} " — фигурные скобки glob не любит
     for path in glob.glob(os.path.join(glob.escape(os.path.join(cfg.vault, TRANSCRIPTS_REL)), "*.md")):
@@ -430,7 +448,8 @@ def scan_candidates(cfg, state, now, since=None):
         if call_id and call_id in done_ids:
             continue  # тот же звонок уже разобран под другим именем файла
         out.append({"name": name, "path": path, "date": day, "krisp_call_id": call_id, "text": text})
-    out.sort(key=lambda c: (c["date"], c["name"]))
+    out.sort(key=lambda c: (c["date"], c["krisp_call_id"] or c["name"],
+                            frontmatter(c["text"]).get("transcript_source") != "krisp-mcp", c["name"]))
     return out
 
 
