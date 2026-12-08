@@ -790,6 +790,41 @@ def parse_krisp_date(date_obj) -> Optional[datetime]:
     return None
 
 
+def parse_krisp_epoch(date_obj) -> Optional[datetime]:
+    """Parse Krisp's nested millisecond timestamp fields."""
+    return parse_krisp_date(date_obj)
+
+
+def parse_call_start(call_name: str, updated_at: Optional[datetime]) -> Optional[datetime]:
+    """Recover the actual meeting start embedded in Krisp's call title.
+
+    ``record.date`` is a write/update timestamp, not the meeting time. Krisp
+    titles commonly start with ``11:31 AM - ... December 6``; use that date
+    and time for audio matching, while keeping ``record.date`` for freshness.
+    """
+    if not updated_at:
+        return None
+    match = re.match(
+        r"^(\d{1,2}:\d{2}\s*[AP]M)\s*[-–—]\s*.*?\b"
+        r"(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})(?:,?\s+(\d{4}))?\s*$",
+        call_name,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    clock, month_name, day, explicit_year = match.groups()
+    month = datetime.strptime(month_name.title(), "%B").month
+    years = [int(explicit_year)] if explicit_year else [updated_at.year - 1, updated_at.year, updated_at.year + 1]
+    candidates = []
+    for year in years:
+        try:
+            parsed = datetime.strptime(f"{year}-{month}-{int(day)} {clock.upper()}", "%Y-%m-%d %I:%M %p")
+            candidates.append(parsed.replace(tzinfo=updated_at.tzinfo))
+        except ValueError:
+            continue
+    return min(candidates, key=lambda dt: abs((dt - updated_at).total_seconds())) if candidates else None
+
+
 def clean_name_for_filename(name: str) -> str:
     name = re.sub(r'[<>:"/\\|?*\n\r\t]', " ", name)
     name = re.sub(r"\s+", " ", name).strip()
@@ -840,19 +875,39 @@ def read_callinfo() -> list[dict]:
             if not call_name:
                 continue
             date = parse_krisp_date(record.get("date"))
+            data_start = next(
+                (parse_krisp_epoch(data.get(field)) for field in
+                 ("usageStartedAt", "createdAt", "spkUsageStartedAt")
+                 if parse_krisp_epoch(data.get(field)) is not None),
+                None,
+            )
+            data_end = parse_krisp_epoch(data.get("usageEndedAt"))
+            call_start = data_start or parse_call_start(call_name, date)
             if date is not None:
                 age_days = (datetime.now().date() - date.date()).days
                 if age_days > CALLINFO_LOOKBACK_DAYS:
                     continue
-            date_str = date.strftime("%Y-%m-%d") if date else "unknown"
             call_id = data.get("callId", "")
-            key = call_id or f"{call_name}|{date.isoformat() if date else date_str}"
+            key = call_id or f"{call_name}|{date.isoformat() if date else 'unknown'}"
+            previous = calls_by_key.get(key, {})
+            # Later updates sometimes replace the dated title with a resolved
+            # name. Keep the start recovered from an earlier revision.
+            call_start = call_start or previous.get("call_start")
+            call_end = data_end or previous.get("call_end")
+            # Keep date as the meeting end: cloud matching and generic retry
+            # consumers rely on date - duration being the start.
+            event_date = call_end or date
+            date_str = event_date.strftime("%Y-%m-%d") if event_date else "unknown"
             transcript = data.get("transcript") or {}
             calls_by_key[key] = {
                 "call_name":         call_name,
-                "date":              date,
+                "date":              event_date,
+                "updated_at":        date,
+                "call_start":        call_start,
+                "call_end":          call_end,
                 "date_str":          date_str,
                 "call_id":           call_id,
+                "asr_stream_id":     data.get("asrStreamId", ""),
                 "app_name":          data.get("appName", ""),
                 "duration_sec":      data.get("meetingDuration", 0),
                 "transcript_status": transcript.get("status", ""),

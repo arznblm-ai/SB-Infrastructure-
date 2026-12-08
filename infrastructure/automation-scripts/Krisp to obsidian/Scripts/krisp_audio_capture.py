@@ -267,7 +267,7 @@ def finish_paired_background(
             f"{Path(main_archive_path).stem} (background)"
         )
     else:
-        call = match_call_by_time(audio_meta["timestamp"], calls)
+        call = match_call_by_time(audio_meta["timestamp"], calls, audio_meta["stream_id"])
         target = build_archive_path(
             helper,
             call,
@@ -415,20 +415,37 @@ def transcribe_with_whisper(audio_path: Path) -> tuple[str, int, str]:
 def match_call_by_time(
     audio_timestamp: float,
     calls: list[dict[str, Any]],
+    stream_id: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
+    # Stream ids are authoritative. A nearby record with another known id
+    # must never win on approximate timing.
+    if stream_id:
+        exact = [call for call in calls if call.get("asr_stream_id") == stream_id]
+        if exact:
+            if len(exact) == 1:
+                return exact[0]
+            call_ids = {call.get("call_id") for call in exact}
+            if len(call_ids) != 1 or None in call_ids or "" in call_ids:
+                return None
+            return exact[-1]
+        calls = [call for call in calls if not call.get("asr_stream_id")]
     matches = []
     for call in calls:
-        record_time = call.get("date")
+        # record.date is an update timestamp; legacy timing is valid only when
+        # the actual start could be recovered from the Krisp call title.
+        record_time = call.get("call_start")
         if record_time is None:
             continue
         duration = max(float(call.get("duration_sec") or 0), 0.0)
         if duration <= 0:
             continue
-        record_ts = record_time.timestamp()
-        start_ts = record_ts - duration
-        if start_ts - 300 <= audio_timestamp <= record_ts + 300:
+        start_ts = record_time.timestamp()
+        if start_ts - 300 <= audio_timestamp <= start_ts + duration + 300:
             matches.append((abs(audio_timestamp - start_ts), call))
     if not matches:
+        return None
+    if len({item[1].get("call_id") for item in matches}) > 1:
+        # Don't assign an audio file when two legacy calls overlap in time.
         return None
     matches.sort(key=lambda item: item[0])
     return matches[0][1]
@@ -447,8 +464,12 @@ def fallback_call(audio_meta: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def desired_note_path(helper, call: dict[str, Any]) -> Path:
+def desired_note_path(
+    helper, call: dict[str, Any], stream_id: Optional[str] = None
+) -> Path:
     clean_name = helper.clean_name_for_filename(call["call_name"])
+    if stream_id:
+        clean_name = f"{clean_name} ({stream_id})"
     filename = f"{{meeting}} {clean_name} – {call['date_str']}.md"
     return TRANSCRIPTS_DIR / filename
 
@@ -463,12 +484,63 @@ def write_local_note(
 ) -> tuple[str, Path]:
     TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     note_index = helper.build_note_index(TRANSCRIPTS_DIR)
-    desired = desired_note_path(helper, call)
+    desired = desired_note_path(
+        helper, call, stream_id if use_stream_id else None
+    )
+
+    def note_ids(path: Path) -> tuple[str, str]:
+        if not path.exists():
+            return "", ""
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return "", ""
+        def field(name: str) -> str:
+            match = re.search(rf"^{re.escape(name)}:\s*([^\s#]+)", text, re.MULTILINE)
+            return match.group(1).strip("'\"`") if match else ""
+        call_id = field("krisp_call_id")
+        if not call_id:
+            match = re.search(r"^\*\*Krisp ID:\*\* `([^`]+)`", text, re.MULTILINE)
+            call_id = match.group(1) if match else ""
+        return call_id, field("krisp_stream_id")
+
+    expected_call_id = "" if use_stream_id else call.get("call_id", "")
+
+    def compatible(path: Path) -> bool:
+        existing_call_id, existing_stream_id = note_ids(path)
+        return not (
+            (existing_call_id and expected_call_id and existing_call_id != expected_call_id)
+            or (existing_call_id and not expected_call_id)
+            or (existing_stream_id and existing_stream_id != stream_id)
+        )
+
+    # Reuse a note previously created by the local fallback if this stream is
+    # now resolvable (or vice versa), avoiding duplicate meeting notes.
+    for candidate in TRANSCRIPTS_DIR.glob("*.md"):
+        try:
+            if re.search(
+                rf"^krisp_stream_id:\s*{re.escape(stream_id)}\s*$",
+                candidate.read_text(encoding="utf-8"), re.MULTILINE,
+            ) and compatible(candidate):
+                desired = candidate
+                break
+        except OSError:
+            continue
     filepath = (
         desired
         if use_stream_id
         else helper.find_existing_note_path(call, desired, note_index)
     )
+    if not compatible(filepath):
+        # A same-title/same-day note can belong to a different known meeting.
+        # Preserve it and choose a deterministic unique filename for this call.
+        identity = expected_call_id or stream_id
+        candidate = desired_note_path(helper, call, identity)
+        counter = 2
+        while candidate.exists() and not compatible(candidate):
+            candidate = desired_note_path(helper, call, f"{identity}-{counter}")
+            counter += 1
+        filepath = candidate
 
     is_existing = filepath.exists()
     if is_existing:
@@ -479,6 +551,13 @@ def write_local_note(
     updated = helper.upsert_frontmatter_field(
         content, "audio_file", str(audio_path)
     )
+    id_field = "krisp_stream_id" if use_stream_id else "krisp_call_id"
+    id_value = stream_id if use_stream_id else call.get("call_id", "")
+    if id_value:
+        updated = helper.upsert_frontmatter_field(updated, id_field, id_value)
+    updated = helper.upsert_frontmatter_field(
+        updated, "krisp_stream_id", stream_id
+    )
     if is_existing and not helper.note_is_pending(updated):
         if updated != content:
             filepath.write_text(updated, encoding="utf-8")
@@ -487,8 +566,6 @@ def write_local_note(
         return "existing_complete", filepath
     content = updated
 
-    id_field = "krisp_stream_id" if use_stream_id else "krisp_call_id"
-    id_value = stream_id if use_stream_id else call.get("call_id", "")
     # ВАЖНО: значение "local-whisper-tiny" — это маркер «черновик, ждёт MCP-замену»,
     # а не имя модели: ровно его сравнивает note_is_pending() в krisp_to_obsidian.py.
     # Менять нельзя, иначе облачный транскрипт перестанет заменять локальный.
@@ -501,6 +578,7 @@ def write_local_note(
     )
     if id_value:
         content = helper.upsert_frontmatter_field(content, id_field, id_value)
+    content = helper.upsert_frontmatter_field(content, "krisp_stream_id", stream_id)
     filepath.write_text(content, encoding="utf-8")
     helper.inject_mcp_content(filepath, f"## Транскрипт\n\n{transcript}")
     log(f"Заметка записана: {filepath.name}")
@@ -562,7 +640,7 @@ def process_staged_files(state: dict[str, dict[str, Any]], helper) -> None:
                 save_state(state)
 
                 if char_count < MIN_TRANSCRIPT_CHARS:
-                    short_call = match_call_by_time(audio_meta["timestamp"], calls)
+                    short_call = match_call_by_time(audio_meta["timestamp"], calls, audio_meta["stream_id"])
                     archive_target = build_archive_path(
                         helper,
                         short_call,
@@ -585,7 +663,7 @@ def process_staged_files(state: dict[str, dict[str, Any]], helper) -> None:
                     save_state(state)
                     continue
 
-            call = match_call_by_time(audio_meta["timestamp"], calls)
+            call = match_call_by_time(audio_meta["timestamp"], calls, audio_meta["stream_id"])
             use_stream_id = False
             if call is None:
                 waiting_since = float(

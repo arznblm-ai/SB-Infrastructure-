@@ -1214,7 +1214,21 @@ def process_meeting(
         return
 
     if not is_ready(content):
-        age_hours = (dt.datetime.now() - dt.datetime.combine(date, dt.time(12))).total_seconds() / 3600
+        # Krisp может создать файл заметки задолго до того, как синхронизация
+        # впервые покажет его этому процессу. Отсчёт ожидания ведём от первого
+        # фактического наблюдения, а не от условного полудня даты встречи.
+        now = dt.datetime.now()
+        since_raw = entry.get("pending_since")
+        if since_raw is None:
+            since = now
+            entry["pending_since"] = now.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            try:
+                since = dt.datetime.strptime(since_raw, "%Y-%m-%d %H:%M:%S")
+            except (TypeError, ValueError):
+                since = now
+                entry["pending_since"] = now.strftime("%Y-%m-%d %H:%M:%S")
+        age_hours = max(0, (now - since).total_seconds() / 3600)
         if TRANSCRIPT_MISSING_PLACEHOLDER in content and age_hours > ABANDON_AFTER_HOURS:
             if entry.get("status") != "abandoned":
                 entry["status"] = "abandoned"
@@ -1230,17 +1244,8 @@ def process_meeting(
                         log(f"abandon alert send failed: {path.name}: {exc}")
         else:
             entry["status"] = "pending"
-            now = dt.datetime.now()
-            since_raw = entry.get("pending_since")
-            if since_raw is None:
-                entry["pending_since"] = now.strftime("%Y-%m-%d %H:%M:%S")
-            elif not entry.get("pending_warned"):
-                try:
-                    since = dt.datetime.strptime(since_raw, "%Y-%m-%d %H:%M:%S")
-                except ValueError:
-                    since = now
-                    entry["pending_since"] = now.strftime("%Y-%m-%d %H:%M:%S")
-                if (now - since).total_seconds() / 3600 > WARN_PENDING_AFTER_HOURS and not dry_run:
+            if not entry.get("pending_warned"):
+                if age_hours > WARN_PENDING_AFTER_HOURS and not dry_run:
                     entry["pending_warned"] = True
                     try:
                         send_to(
